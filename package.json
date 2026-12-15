@@ -45,9 +45,9 @@
     "lint": "oxlint",
     "prepare": "husky",
     "prepublishOnly": "pnpm run build",
-    "release": "run-s release:check release:version release:sync",
-    "release:check": "run-s format:check lint typecheck",
-    "release:sync": "npx sync-npm-packages --target npmmirror",
+    "release": "run-s release:check release:version",
+    "release:check": "run-s format:check lint typecheck test",
+    "release:sync": "node bin.mjs --target npmmirror",
     "release:version": "bumpp",
     "test": "vitest",
     "typecheck": "tsc --noEmit"

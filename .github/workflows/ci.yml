@@ -23,4 +23,6 @@ jobs:
       - run: pnpm run format:check
       - run: pnpm run lint
       - run: pnpm run typecheck
+      - run: pnpm test
       - run: pnpm run build
+      - run: node bin.mjs --target npmmirror --dry

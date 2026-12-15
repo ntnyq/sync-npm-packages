@@ -6,9 +6,7 @@ export default defineConfig([
     deps: {
       onlyBundle: ['@ntnyq/utils'],
     },
-    dts: {
-      tsgo: true,
-    },
+    dts: true,
     entry: ['src/index.ts'],
     minify: 'dce-only',
     platform: 'node',

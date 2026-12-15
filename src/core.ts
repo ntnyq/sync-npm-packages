@@ -1,97 +1,36 @@
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
 import process from 'node:process'
-import { toArray, unique } from '@ntnyq/utils'
-import { glob } from 'tinyglobby'
+import { setTimeout as delay } from 'node:timers/promises'
+import { toArray } from '@ntnyq/utils'
 import c from 'tinyrainbow'
-import { syncPackageToRegistry } from './transport'
-import type { DetectOptions, PackageJson, SyncOptions } from './types'
-import { assertSyncTarget, isValidPublicPackage } from './utils'
+import { createSyncCache } from './cache'
+import { detectPackages } from './detect'
+import {
+  normalizeRegistryHost,
+  resolveSyncRequest,
+  syncPackageToRegistry,
+} from './transport'
+import type { DetectOptions, SyncOptions } from './types'
+import { assertSyncTarget } from './utils'
 
-/**
- * node_modules must be ignored
- */
-const IGNORE_NODE_MODULES = '**/node_modules/**'
-
-/**
- * default patterns to be ignored
- */
-const DEFAULT_IGNORE = [
-  IGNORE_NODE_MODULES,
-  '**/.git/**',
-  '**/docs/**',
-  '**/tests/**',
-  '**/examples/**',
-  '**/fixtures/**',
-  '**/playground/**',
-]
-
-/**
- * glob pattern to match package.json files
- */
-const GLOB_PACKAGE_JSON = '**/package.json'
-
-/**
- * Default retry count
- */
 const DEFAULT_RETRY = 3
-
-/**
- * Default retry delay in milliseconds
- */
 const DEFAULT_RETRY_DELAY = 1000
-
-/**
- * Default concurrency limit
- */
 const DEFAULT_CONCURRENCY = 5
+const MAX_TIMER_DELAY = 2 ** 31 - 1
 
-/**
- * Delay for a specified amount of time
- * @param ms - milliseconds to delay
- */
-function delay(ms: number): Promise<void> {
-  return new Promise(resolve => setTimeout(resolve, ms))
-}
+function validateLimits(options: SyncOptions) {
+  for (const [key, min, max] of [
+    ['retry', 0, Number.MAX_SAFE_INTEGER],
+    ['retryDelay', 0, MAX_TIMER_DELAY],
+    ['concurrency', 1, Number.MAX_SAFE_INTEGER],
+    ['timeout', 1, MAX_TIMER_DELAY],
+  ] as const) {
+    const value = options[key]
 
-/**
- * Load cached package names
- * @param cacheDir - cache directory
- */
-async function loadSyncCache(cacheDir: string): Promise<Set<string>> {
-  try {
-    const cachePath = join(cacheDir, 'synced-packages.json')
-    const content = await readFile(cachePath, 'utf8')
-    const data = JSON.parse(content) as { packages: string[] }
-    return new Set(data.packages)
-  } catch {
-    return new Set()
-  }
-}
-
-/**
- * Save cached package names
- * @param cacheDir - cache directory
- * @param packages - package names to cache
- */
-async function saveSyncCache(
-  cacheDir: string,
-  packages: Set<string>,
-): Promise<void> {
-  try {
-    await mkdir(cacheDir, { recursive: true })
-    const cachePath = join(cacheDir, 'synced-packages.json')
-    const data = {
-      packages: Array.from(packages),
-      timestamp: new Date().toISOString(),
-    }
-    await writeFile(cachePath, JSON.stringify(data, null, 2), 'utf8')
-  } catch (error) {
-    // Silently ignore cache write errors
-    if (error instanceof Error) {
-      console.warn(
-        c.yellow(`Warning: Failed to save sync cache: ${error.message}`),
-      )
+    if (
+      value !== undefined &&
+      (!Number.isSafeInteger(value) || value < min || value > max)
+    ) {
+      throw new Error(`${key} must be an integer between ${min} and ${max}`)
     }
   }
 }
@@ -101,51 +40,23 @@ async function saveSyncCache(
  * @param packageName - package name
  * @param options - sync options
  */
-async function syncPackageWithRetry(
-  packageName: string,
-  options: SyncOptions,
-): Promise<void> {
+async function syncPackageWithRetry(packageName: string, options: SyncOptions) {
   const maxRetries = options.retry ?? DEFAULT_RETRY
   const retryDelay = options.retryDelay ?? DEFAULT_RETRY_DELAY
-  const { verbose, silent, debug, beforeSync, afterSync } = options
-
-  try {
-    // Call beforeSync hook
-    if (beforeSync) {
-      await beforeSync(packageName)
-    }
-  } catch (error) {
-    if (afterSync) {
-      await afterSync(
-        packageName,
-        error instanceof Error ? error : new Error(String(error)),
-      )
-    }
-    throw error
-  }
+  const { verbose, silent, debug } = options
 
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    if (debug && !silent) {
+      console.log(
+        c.dim(
+          `  Attempting ${packageName} (${attempt + 1}/${maxRetries + 1})...`,
+        ),
+      )
+    }
+
     try {
-      if (debug && !silent) {
-        console.log(
-          c.dim(
-            `  Attempting ${packageName} (${attempt + 1}/${maxRetries + 1})...`,
-          ),
-        )
-      }
-
       await syncPackageToRegistry(packageName, options)
-
-      if (verbose && !silent) {
-        console.log(c.green(`  ✓ ${packageName}`))
-      }
-
-      // Call afterSync hook on success
-      if (afterSync) {
-        await afterSync(packageName)
-      }
-
-      return
+      break
     } catch (error) {
       const isLastAttempt = attempt === maxRetries
 
@@ -166,24 +77,63 @@ async function syncPackageWithRetry(
           )
         }
 
-        // Call afterSync hook on final failure
-        if (afterSync) {
-          await afterSync(
-            packageName,
-            error instanceof Error ? error : new Error(String(error)),
-          )
-        }
-
         throw error
       }
 
       // Exponential backoff
-      const waitTime = retryDelay * 2 ** attempt
+      const waitTime =
+        retryDelay === 0
+          ? 0
+          : Math.min(MAX_TIMER_DELAY, retryDelay * 2 ** attempt)
+
       if (debug && !silent) {
         console.log(c.dim(`  Waiting ${waitTime}ms before retry...`))
       }
+
       await delay(waitTime)
     }
+  }
+
+  if (verbose && !silent) {
+    console.log(c.green(`  ✓ ${packageName}`))
+  }
+}
+
+/**
+ * Run hooks once per package and preserve the sync result if afterSync fails.
+ */
+async function syncPackage(packageName: string, options: SyncOptions) {
+  const { beforeSync, afterSync, silent } = options
+  let syncError: Error | undefined
+
+  try {
+    if (beforeSync) {
+      await beforeSync(packageName)
+    }
+
+    await syncPackageWithRetry(packageName, options)
+  } catch (error) {
+    syncError = error instanceof Error ? error : new Error(String(error))
+  }
+
+  try {
+    if (syncError) {
+      await afterSync?.(packageName, syncError)
+    } else {
+      await afterSync?.(packageName)
+    }
+  } catch (error) {
+    if (!silent) {
+      console.warn(
+        c.yellow(
+          `Warning: afterSync failed for ${packageName}: ${error instanceof Error ? error.message : String(error)}`,
+        ),
+      )
+    }
+  }
+
+  if (syncError) {
+    throw syncError
   }
 }
 
@@ -209,107 +159,135 @@ async function syncPackageWithRetry(
 export async function syncNpmPackages(
   input: string | string[],
   options: SyncOptions,
-): Promise<void> {
-  let packages = unique(toArray(input))
-  const {
-    silent,
-    verbose,
-    concurrency = DEFAULT_CONCURRENCY,
-    cache,
-    cacheDir = '.sync-cache',
-  } = options
+) {
+  const packages = new Map(toArray(input).map(name => [name, undefined]))
 
+  await syncPackages(packages, options)
+}
+
+/**
+ * Validate configuration before hooks, retries and cache access. The CLI
+ * also uses this step for dry runs.
+ */
+function validateSyncOptions(options: SyncOptions, count: number) {
   assertSyncTarget(options.target)
+  validateLimits(options)
 
-  // Load cache if enabled
-  let syncedPackages = new Set<string>()
-  if (cache) {
-    syncedPackages = await loadSyncCache(cacheDir)
-    packages = packages.filter(pkg => !syncedPackages.has(pkg))
+  if (
+    options.cache &&
+    options.cacheDir !== undefined &&
+    (typeof options.cacheDir !== 'string' || !options.cacheDir.trim())
+  ) {
+    throw new Error('cacheDir must be a non-empty string')
+  }
 
-    if (!silent && verbose && syncedPackages.size > 0) {
-      console.log(
-        c.dim(`\nSkipping ${syncedPackages.size} already synced package(s)\n`),
-      )
+  try {
+    resolveSyncRequest('package', options)
+
+    return normalizeRegistryHost(options.registry)
+  } catch (error) {
+    throw new Error(
+      `Failed to sync ${count} package(s): ${error instanceof Error ? error.message : String(error)}`,
+      { cause: error },
+    )
+  }
+}
+
+export async function syncPackages(
+  packages: Map<string, string | undefined>,
+  options: SyncOptions,
+) {
+  const { silent, verbose, dry, concurrency = DEFAULT_CONCURRENCY } = options
+
+  const registry = validateSyncOptions(options, packages.size)
+
+  for (const name of packages.keys()) {
+    if (typeof name !== 'string' || !name.trim()) {
+      throw new Error('Package names must be non-empty strings')
     }
   }
 
-  if (packages.length === 0) {
-    if (!silent && verbose && cache) {
-      console.log(c.green('All packages have been synced already!'))
-    }
-    return
+  if (!packages.size) {
+    return []
   }
 
-  if (!silent && verbose) {
+  const cache = options.cache
+    ? createSyncCache({ ...options, registry })
+    : undefined
+  const errors: { package: string; error: Error }[] = []
+  const entries = packages.entries()
+  const skipped = new Set<string>()
+  let completed = 0
+
+  if (!silent && verbose && !dry) {
     console.log(
       c.dim(
-        `\nSyncing ${packages.length} package(s) with concurrency ${concurrency}...\n`,
+        `\nSyncing ${packages.size} package(s) with concurrency ${concurrency}...\n`,
       ),
     )
   }
 
-  const errors: { package: string; error: Error }[] = []
-  const executing: Promise<void>[] = []
-  let completed = 0
+  async function worker() {
+    for (const [name, version] of entries) {
+      if (cache && (await cache.has(name, version))) {
+        skipped.add(name)
+      } else if (!dry) {
+        try {
+          await syncPackage(name, options)
 
-  for (const pkg of packages) {
-    const promise = syncPackageWithRetry(pkg, options)
-      .then(() => {
-        completed++
-        // Add to cache on success
-        if (cache) {
-          syncedPackages.add(pkg)
+          if (cache) {
+            await cache.save(name, version)
+          }
+        } catch (error) {
+          errors.push({
+            package: name,
+            error: error instanceof Error ? error : new Error(String(error)),
+          })
         }
-        if (!silent && !verbose) {
-          // Show progress in non-verbose mode
-          process.stdout.write(
-            `\r${c.dim(`Progress: ${completed}/${packages.length}`)} ${c.green('✓'.repeat(Math.floor((completed / packages.length) * 20)))}`,
-          )
-        }
-      })
-      .catch(error => {
-        completed++
-        errors.push({ package: pkg, error: error as Error })
-        if (!silent && !verbose) {
-          process.stdout.write(
-            `\r${c.dim(`Progress: ${completed}/${packages.length}`)} ${c.green('✓'.repeat(Math.floor((completed / packages.length) * 20)))}`,
-          )
-        }
-      })
-      .finally(() => {
-        executing.splice(executing.indexOf(promise), 1)
-      })
+      }
 
-    executing.push(promise)
+      completed++
 
-    if (executing.length >= concurrency) {
-      await Promise.race(executing)
+      if (!silent && !verbose && !dry) {
+        process.stdout.write(
+          `\r${c.dim(`Progress: ${completed}/${packages.size}`)} ${c.green('✓'.repeat(Math.floor((completed / packages.size) * 20)))}`,
+        )
+      }
     }
   }
 
-  await Promise.all(executing)
+  await Promise.all(
+    Array.from({ length: Math.min(concurrency, packages.size) }, worker),
+  )
 
-  // Save cache if enabled
-  if (cache && syncedPackages.size > 0) {
-    await saveSyncCache(cacheDir, syncedPackages)
+  if (dry) {
+    return [...packages.keys()].filter(name => !skipped.has(name))
   }
 
-  // Clear progress line
-  if (!silent && !verbose && packages.length > 0) {
+  if (!silent && !verbose) {
     process.stdout.write('\n')
   }
 
-  // Report errors
+  if (!silent && verbose && skipped.size) {
+    console.log(c.dim(`Skipped ${skipped.size} already synced package(s)`))
+  }
+
   if (errors.length > 0) {
     if (!silent) {
       console.log(c.red(`\n${errors.length} package(s) failed to sync:`))
+
       for (const { package: pkg, error } of errors) {
         console.log(c.red(`  - ${pkg}: ${error.message}`))
       }
     }
-    throw new Error(`Failed to sync ${errors.length} package(s)`)
+
+    throw new AggregateError(
+      errors.map(item => item.error),
+      `Failed to sync ${errors.length} package(s)`,
+    )
   }
+
+  return []
 }
 
 /**
@@ -321,65 +299,7 @@ export async function syncNpmPackages(
 export async function getValidPackageNames(
   options: DetectOptions = {},
 ): Promise<string[]> {
-  const {
-    cwd = process.cwd(),
-    defaultIgnore: useDefaultIgnore = true,
-    ignore: userIgnore = [],
-    include = [],
-    exclude = [],
-    withOptional = false,
-  } = options
-  const ignore = toArray(userIgnore)
-
-  if (useDefaultIgnore) {
-    ignore.push(...DEFAULT_IGNORE)
-  } else {
-    ignore.push(IGNORE_NODE_MODULES)
-  }
-
-  const files = await glob(GLOB_PACKAGE_JSON, {
-    cwd,
-    ignore,
-    absolute: true,
-    onlyFiles: true,
-  })
-  const packages: string[] = [...toArray(include)]
-
-  const fileContents = await Promise.all(
-    files.map(async file => {
-      try {
-        const content = await readFile(file, 'utf8')
-        return JSON.parse(content) as PackageJson
-      } catch (error) {
-        // Ignore invalid JSON files
-        if (error instanceof Error) {
-          console.warn(
-            c.yellow(`Warning: Failed to parse ${file}: ${error.message}`),
-          )
-        }
-        return null
-      }
-    }),
-  )
-
-  // Use Set for better performance on exclude check
-  const excludeSet = new Set(toArray(exclude))
-
-  for (const packageJson of fileContents) {
-    if (!packageJson) {
-      continue
-    }
-
-    if (isValidPublicPackage(packageJson)) {
-      packages.push(packageJson.name)
-
-      if (withOptional) {
-        packages.push(...Object.keys(packageJson.optionalDependencies || {}))
-      }
-    }
-  }
-
-  return unique(packages.filter(pkg => !excludeSet.has(pkg)))
+  return [...(await detectPackages(options)).keys()]
 }
 
 /**
@@ -396,9 +316,10 @@ export async function getValidPackageNames(
  */
 export async function syncNpmPackagesAuto(
   options: DetectOptions & SyncOptions,
-): Promise<void> {
+) {
   assertSyncTarget(options.target)
 
-  const packages = await getValidPackageNames(options)
-  return syncNpmPackages(packages, options)
+  const packages = await detectPackages(options)
+
+  await syncPackages(packages, options)
 }

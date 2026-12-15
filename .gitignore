@@ -3,6 +3,7 @@ node_modules
 *.log*
 *.local
 .cache
+.sync-cache
 
 temp
 dist

@@ -18,9 +18,9 @@ export function defineConfig(config: OptionalOptions = {}): OptionalOptions {
  * @param cliConfig - cli config
  * @returns merged config
  */
-export async function resolveConfig<T extends OptionalOptions = {}>(
-  cliConfig: Partial<T> = {},
-): Promise<Partial<T>> {
+export async function resolveConfig<
+  T extends OptionalOptions = OptionalOptions,
+>(cliConfig: Partial<T> = {}): Promise<OptionalOptions & Partial<T>> {
   const loader = createConfigLoader<T>({
     sources: [
       {

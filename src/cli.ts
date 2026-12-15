@@ -1,10 +1,12 @@
 import process from 'node:process'
+import { parseArgs } from 'node:util'
 import { cac } from 'cac'
 import c from 'tinyrainbow'
 import { name, version } from '../package.json'
 import { resolveConfig } from './config'
-import { getValidPackageNames, syncNpmPackages } from './core'
-import type { Options } from './types'
+import { syncPackages } from './core'
+import { detectPackages } from './detect'
+import type { OptionalOptions } from './types'
 import { assertSyncTarget } from './utils'
 
 const cli = cac(name)
@@ -12,100 +14,144 @@ const cli = cac(name)
 cli
   .version(version)
   .option('--debug', 'Enable debug mode')
-  .option('--cwd [cwd]', 'Current working directory')
-  .option('--target [target]', 'The mirror site preset')
-  .option('--sync-method [syncMethod]', 'HTTP method for sync request')
+  .option('--cwd <cwd>', 'Current working directory')
+  .option('--target <target>', 'The mirror site preset')
+  .option('--registry <registry>', 'Public registry host or HTTPS URL')
+  .option('--sync-method <syncMethod>', 'HTTP method for sync request')
   .option(
-    '--sync-path-template [syncPathTemplate]',
+    '--sync-path-template <syncPathTemplate>',
     'Request path template for custom target, supports {packageName}',
   )
-  .option('--ignore [ignore]', 'Ignore package.json pattern')
-  .option('--include [include]', 'Additional packages to sync')
-  .option('--exclude [exclude]', 'Exclude packages from being synced')
+  .option('--ignore <ignore>', 'Ignore package.json pattern')
+  .option('--include <include>', 'Additional packages to sync')
+  .option('--exclude <exclude>', 'Exclude packages from being synced')
   .option('--with-optional', 'With optionalDependencies in package.json')
   .option('--no-default-ignore', 'Disable default ignore patterns')
   .option('--dry', 'Dry run')
-  .option('--retry [retry]', 'Number of retry attempts on failure', {
+  .option('--retry <retry>', 'Number of retry attempts on failure', {
     default: 3,
   })
   .option(
-    '--retry-delay [retryDelay]',
+    '--retry-delay <retryDelay>',
     'Delay between retries in milliseconds',
     {
       default: 1000,
     },
   )
-  .option('--concurrency [concurrency]', 'Maximum concurrent sync requests', {
+  .option('--concurrency <concurrency>', 'Maximum concurrent sync requests', {
     default: 5,
   })
-  .option('--timeout [timeout]', 'Request timeout in milliseconds', {
+  .option('--timeout <timeout>', 'Request timeout in milliseconds', {
     default: 10_000,
   })
   .option('--verbose', 'Enable verbose output')
   .option('--silent', 'Silent mode, suppress all output')
-  .help()
+  .help(sections =>
+    sections.filter(
+      section =>
+        !section.title ||
+        section.title === 'Usage' ||
+        section.title === 'Options',
+    ),
+  )
 
-cli.command('').action(async (options: Options) => {
-  let silent = Boolean(options.silent)
+/**
+ * CAC coerces numeric-looking values, including package names like 00123.
+ * Preserve the exact spelling of filesystem paths, patterns and names.
+ */
+function preserveStringOptions(options: OptionalOptions) {
+  const keys = ['cwd', 'include', 'exclude', 'ignore'] as const
 
-  try {
-    const resolvedConfig = await resolveConfig(options)
-    silent = Boolean(resolvedConfig.silent)
+  for (const key of keys) {
+    const parsed = options[key]
 
-    assertSyncTarget(resolvedConfig.target)
+    if (
+      Array.isArray(parsed) &&
+      parsed.some(item => typeof item === 'boolean')
+    ) {
+      throw new Error(`Missing value for --${key}`)
+    }
+  }
 
-    if (!resolvedConfig.silent) {
+  if (
+    !keys.some(key =>
+      [options[key]].flat().some(item => typeof item === 'number'),
+    )
+  ) {
+    return
+  }
+
+  const { values } = parseArgs({
+    strict: false,
+    options: {
+      cwd: { type: 'string' },
+      include: { type: 'string', multiple: true },
+      exclude: { type: 'string', multiple: true },
+      ignore: { type: 'string', multiple: true },
+    },
+  })
+
+  for (const key of keys) {
+    const value = values[key]
+
+    if (value !== undefined) {
+      Object.assign(options, { [key]: value })
+    }
+  }
+}
+
+let silent = false
+
+cli
+  .command('')
+  .usage('[options]')
+  .ignoreOptionDefaultValue()
+  .action(async (options: OptionalOptions) => {
+    preserveStringOptions(options)
+
+    const config = await resolveConfig(options)
+    const { target } = config
+
+    silent = Boolean(config.silent)
+    assertSyncTarget(target)
+
+    if (!silent) {
       console.log(`\n${c.bold(c.magenta(name))} ${c.dim(`v${version}`)}`)
       console.log(c.dim('--------------'))
     }
 
-    const packages = await getValidPackageNames(resolvedConfig)
+    const packages = await detectPackages(config)
+    const pending = await syncPackages(packages, { ...config, target })
 
-    if (packages.length === 0) {
-      if (!resolvedConfig.silent) {
-        console.log(c.red('No packages detected.'))
-      }
+    if (silent) {
       return
     }
 
-    /**
-     * Print all detected packages in a user-friendly list.
-     */
-    function printPackages() {
+    if (!packages.size) {
+      console.log(c.red('No packages detected.'))
+    } else if (config.dry) {
+      console.log(c.yellow('\nDry run, sync is skipped.'))
       console.log(c.dim('\nDetected packages to sync:'))
 
-      for (const pkg of packages) {
+      for (const pkg of pending) {
         console.log(`- ${c.cyan(c.bold(pkg))}`)
       }
 
       console.log()
-    }
-
-    if (resolvedConfig.dry) {
-      if (!resolvedConfig.silent) {
-        console.log(c.yellow('\nDry run, sync is skipped.'))
-        printPackages()
-      }
-      return
-    }
-
-    // target has been asserted before
-    await syncNpmPackages(packages, resolvedConfig as Options)
-
-    if (!resolvedConfig.silent) {
+    } else {
       console.log(c.green('\nSync successfully!'))
     }
-  } catch (error) {
-    if (!silent) {
-      console.error(c.red(String(error)))
+  })
 
-      if (error instanceof Error && error.stack) {
-        console.error(c.dim(error.stack?.split('\n').slice(1).join('\n')))
-      }
-    }
+try {
+  const { options } = cli.parse(process.argv, { run: false })
 
-    process.exit(1)
+  silent = Boolean(options.silent)
+  await cli.runMatchedCommand()
+} catch (error) {
+  if (!silent) {
+    console.error(c.red(String(error)))
   }
-})
 
-cli.parse()
+  process.exitCode = 1
+}

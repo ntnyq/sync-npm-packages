@@ -1,71 +1,41 @@
 import { request } from 'node:https'
+import { BlockList, isIP } from 'node:net'
 import type { SyncOptions } from './types'
 
 const DEFAULT_REQUEST_TIMEOUT = 10_000
 const DEFAULT_REGISTRY_HOST = 'registry.npmmirror.com'
 
-/**
- * Check whether an IPv4 hostname belongs to private/local ranges.
- * @param hostname - hostname in IPv4 format
- * @returns true when host is private or local IPv4
- */
-function isPrivateIpv4(hostname: string): boolean {
-  const parts = hostname.split('.').map(Number)
-  if (parts.length !== 4 || parts.some(part => Number.isNaN(part))) {
-    return false
+const MAX_ERROR_LENGTH = 4096
+
+const LOCAL_ADDRESSES = new BlockList()
+
+LOCAL_ADDRESSES.addSubnet('0.0.0.0', 8)
+LOCAL_ADDRESSES.addSubnet('10.0.0.0', 8)
+LOCAL_ADDRESSES.addSubnet('127.0.0.0', 8)
+LOCAL_ADDRESSES.addSubnet('169.254.0.0', 16)
+LOCAL_ADDRESSES.addSubnet('172.16.0.0', 12)
+LOCAL_ADDRESSES.addSubnet('192.168.0.0', 16)
+LOCAL_ADDRESSES.addAddress('::', 'ipv6')
+LOCAL_ADDRESSES.addAddress('::1', 'ipv6')
+LOCAL_ADDRESSES.addSubnet('fe80::', 10, 'ipv6')
+LOCAL_ADDRESSES.addSubnet('fc00::', 7, 'ipv6')
+
+function isUnsafeHost(host: string) {
+  const hostname = host.replace(/\.$/u, '')
+
+  switch (isIP(hostname)) {
+    case 4:
+      return LOCAL_ADDRESSES.check(hostname)
+    case 6:
+      return LOCAL_ADDRESSES.check(hostname, 'ipv6')
+    default:
+      return (
+        !hostname || hostname === 'localhost' || hostname.endsWith('.localhost')
+      )
   }
-
-  const [a, b] = parts
-
-  return (
-    a === 0 ||
-    a === 10 ||
-    a === 127 ||
-    (a === 169 && b === 254) ||
-    (a === 172 && b >= 16 && b <= 31) ||
-    (a === 192 && b === 168)
-  )
 }
 
-/**
- * Check whether an IPv6 hostname belongs to private/local ranges.
- * @param hostname - hostname in IPv6 format
- * @returns true when host is private or local IPv6
- */
-function isPrivateIpv6(hostname: string): boolean {
-  if (!hostname.includes(':')) {
-    return false
-  }
-
-  const normalized = hostname.toLowerCase()
-  return (
-    normalized === '::1' ||
-    normalized.startsWith('fe80:') ||
-    normalized.startsWith('fc') ||
-    normalized.startsWith('fd')
-  )
-}
-
-/**
- * Validate whether a host is unsafe for outbound registry requests.
- * @param hostname - normalized hostname
- * @returns true when hostname points to localhost/private network
- */
-function isUnsafeHost(hostname: string): boolean {
-  const normalized = hostname.toLowerCase()
-  return (
-    normalized === 'localhost' ||
-    normalized.endsWith('.localhost') ||
-    isPrivateIpv4(normalized) ||
-    isPrivateIpv6(normalized)
-  )
-}
-
-/**
- * Normalize and validate registry host for outbound requests.
- * @param registry - registry host or HTTPS URL
- */
-export function normalizeRegistryHost(registry?: string): string {
+function resolveRegistry(registry?: string) {
   const rawRegistry = (registry ?? DEFAULT_REGISTRY_HOST).trim()
 
   if (!rawRegistry) {
@@ -93,7 +63,7 @@ export function normalizeRegistryHost(registry?: string): string {
     throw new Error('Registry must not include query or hash')
   }
 
-  const host = url.hostname.toLowerCase()
+  const host = url.hostname.replace(/^\[|\]$/gu, '')
 
   if (!host) {
     throw new Error('Registry host cannot be empty')
@@ -103,7 +73,19 @@ export function normalizeRegistryHost(registry?: string): string {
     throw new Error('Registry host must be a public host')
   }
 
-  return host
+  if (url.port === '0') {
+    throw new Error('Registry port must be positive')
+  }
+
+  return {
+    host,
+    port: url.port || undefined,
+    authority: url.host,
+  }
+}
+
+export function normalizeRegistryHost(registry?: string): string {
+  return resolveRegistry(registry).authority
 }
 
 /**
@@ -112,6 +94,7 @@ export function normalizeRegistryHost(registry?: string): string {
  */
 export function buildSyncRequestPath(packageName: string): string {
   const encodedPackageName = encodeURIComponent(packageName)
+
   return `/-/package/${encodedPackageName}/syncs`
 }
 
@@ -125,7 +108,7 @@ export function buildCustomSyncRequestPath(
   packageName: string,
   syncPathTemplate?: string,
 ): string {
-  if (!syncPathTemplate) {
+  if (typeof syncPathTemplate !== 'string' || !syncPathTemplate) {
     throw new Error(
       'syncPathTemplate is required when target is custom and must contain {packageName}',
     )
@@ -135,11 +118,18 @@ export function buildCustomSyncRequestPath(
     throw new Error('syncPathTemplate must include {packageName} placeholder')
   }
 
+  if (/[^\x21-\x7E]|#/u.test(syncPathTemplate)) {
+    throw new Error(
+      'syncPathTemplate must be URL-encoded and contain no fragment',
+    )
+  }
+
   if (!syncPathTemplate.startsWith('/')) {
     throw new Error('syncPathTemplate must start with /')
   }
 
   const encodedPackageName = encodeURIComponent(packageName)
+
   return syncPathTemplate.replaceAll('{packageName}', encodedPackageName)
 }
 
@@ -153,7 +143,11 @@ export function resolveSyncRequest(
   packageName: string,
   options: SyncOptions,
 ): { method: 'PUT' | 'POST' | 'PATCH'; path: string } {
-  const method = options.syncMethod ?? 'PUT'
+  const { syncMethod: method = 'PUT' } = options
+
+  if (method !== 'PUT' && method !== 'POST' && method !== 'PATCH') {
+    throw new Error('syncMethod must be PUT, POST or PATCH')
+  }
 
   if (options.target === 'custom') {
     return {
@@ -176,56 +170,73 @@ export function resolveSyncRequest(
 export async function syncPackageToRegistry(
   packageName: string,
   options: SyncOptions,
-): Promise<void> {
+) {
   const timeout = options.timeout ?? DEFAULT_REQUEST_TIMEOUT
-  const registryHost = normalizeRegistryHost(options.registry)
+  const { host, port } = resolveRegistry(options.registry)
   const { method, path } = resolveSyncRequest(packageName, options)
+  let timer: NodeJS.Timeout | undefined
 
   return new Promise<void>((resolve, reject) => {
+    function fail(error: Error) {
+      reject(
+        new Error(`Failed to sync ${packageName}: ${error.message}`, {
+          cause: error,
+        }),
+      )
+    }
+
     const req = request(
       {
         method,
         path,
-        host: registryHost,
+        host,
+        port,
         protocol: 'https:',
         headers: {
           'content-length': 0,
         },
-        timeout,
       },
       res => {
+        const success =
+          res.statusCode !== undefined &&
+          res.statusCode >= 200 &&
+          res.statusCode < 300
         let responseBody = ''
 
-        res.on('data', chunk => {
-          responseBody += chunk
+        res.on('error', fail)
+        res.on('aborted', () => fail(new Error('Response aborted')))
+        res.setEncoding('utf8')
+        res.on('data', (chunk: string) => {
+          if (!success && responseBody.length < MAX_ERROR_LENGTH) {
+            responseBody += chunk.slice(
+              0,
+              MAX_ERROR_LENGTH - responseBody.length,
+            )
+          }
         })
 
         res.on('end', () => {
-          if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
+          if (success) {
             resolve()
           } else {
-            const errorMsg = responseBody
-              ? `HTTP ${res.statusCode}: ${responseBody}`
-              : `HTTP ${res.statusCode}`
-            reject(new Error(`Failed to sync ${packageName}: ${errorMsg}`))
+            fail(
+              new Error(
+                `HTTP ${res.statusCode}${responseBody ? `: ${responseBody}` : ''}`,
+              ),
+            )
           }
         })
       },
     )
 
-    req.on('error', err => {
-      reject(new Error(`Failed to sync ${packageName}: ${err.message}`))
-    })
+    req.on('error', fail)
 
-    req.on('timeout', () => {
+    // Bound the entire request, including connection setup and a slow body.
+    timer = setTimeout(() => {
+      fail(new Error(`Request timeout after ${timeout}ms`))
       req.destroy()
-      reject(
-        new Error(
-          `Failed to sync ${packageName}: Request timeout after ${timeout}ms`,
-        ),
-      )
-    })
+    }, timeout)
 
     req.end()
-  })
+  }).finally(() => clearTimeout(timer))
 }

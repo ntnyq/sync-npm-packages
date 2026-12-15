@@ -9,6 +9,7 @@ describe('utils', () => {
         name: 'test-package',
         version: '1.0.0',
       }
+
       expect(isValidPublicPackage(pkg)).toBeTruthy()
     })
 
@@ -18,6 +19,7 @@ describe('utils', () => {
         version: '1.0.0',
         private: true,
       }
+
       expect(isValidPublicPackage(pkg)).toBeFalsy()
     })
 
@@ -26,6 +28,7 @@ describe('utils', () => {
       const pkg: PackageJson = {
         version: '1.0.0',
       }
+
       expect(isValidPublicPackage(pkg)).toBeFalsy()
     })
 
@@ -34,12 +37,14 @@ describe('utils', () => {
       const pkg: PackageJson = {
         name: 'test-package',
       }
+
       expect(isValidPublicPackage(pkg)).toBeFalsy()
     })
 
     it('should return false for package without name and version', () => {
       // @ts-expect-error no required fields
       const pkg: PackageJson = {}
+
       expect(isValidPublicPackage(pkg)).toBeFalsy()
     })
   })

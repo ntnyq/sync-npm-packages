@@ -1,4 +1,8 @@
-import { describe, expect, it } from 'vitest'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import process from 'node:process'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { defineConfig, resolveConfig } from '../src/config'
 import type { OptionalOptions } from '../src/types'
 
@@ -9,6 +13,7 @@ describe('config', () => {
         target: 'npmmirror',
         cwd: '/test',
       }
+
       expect(defineConfig(config)).toStrictEqual(config)
     })
 
@@ -29,17 +34,31 @@ describe('config', () => {
         defaultIgnore: false,
         dry: true,
       }
+
       expect(defineConfig(config)).toStrictEqual(config)
     })
   })
 
   describe(resolveConfig, () => {
+    let cwd: string
+
+    beforeEach(async () => {
+      cwd = await mkdtemp(join(tmpdir(), 'sync-config-'))
+      vi.spyOn(process, 'cwd').mockReturnValue(cwd)
+    })
+
+    afterEach(async () => {
+      vi.restoreAllMocks()
+      await rm(cwd, { recursive: true, force: true })
+    })
+
     it('should return cli config when no config file exists', async () => {
       const cliConfig: OptionalOptions = {
         target: 'npmmirror',
         cwd: '/test',
       }
       const result = await resolveConfig(cliConfig)
+
       expect(result).toStrictEqual(cliConfig)
     })
 
@@ -48,13 +67,26 @@ describe('config', () => {
         target: 'npmmirror',
         dry: true,
       }
+
+      await writeFile(
+        join(cwd, '.syncrc.json'),
+        '{"target":"custom","retry":1}',
+      )
+      await writeFile(
+        join(cwd, 'sync.config.json'),
+        '{"target":"custom","retry":0,"dry":false}',
+      )
+
       const result = await resolveConfig(cliConfig)
+
+      expect(result.retry).toBe(0)
       expect(result.target).toBe('npmmirror')
       expect(result.dry).toBeTruthy()
     })
 
     it('should work with empty cli config', async () => {
       const result = await resolveConfig({})
+
       expect(result).toBeDefined()
     })
 
@@ -63,6 +95,7 @@ describe('config', () => {
         target: 'npmmirror',
       }
       const result = await resolveConfig(cliConfig)
+
       expect(result.target).toBe('npmmirror')
     })
   })

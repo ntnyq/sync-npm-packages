@@ -1,5 +1,11 @@
 import { describe, expectTypeOf, expect, it } from 'vitest'
 import * as syncNpmPackages from '../src/index'
+import type {
+  DetectOptions,
+  Options,
+  OptionalOptions,
+  SyncOptions,
+} from '../src/index'
 
 describe('index', () => {
   it('should export syncNpmPackages function', () => {
@@ -17,9 +23,28 @@ describe('index', () => {
     expectTypeOf(syncNpmPackages.defineConfig).toBeFunction()
   })
 
-  it('should export all required types', () => {
-    // Types are checked at compile time
-    // This test ensures the exports are available at runtime
-    expect(syncNpmPackages).toBeDefined()
+  it('exports only public runtime APIs', () => {
+    expect(Object.keys(syncNpmPackages).toSorted()).toStrictEqual([
+      'defineConfig',
+      'getValidPackageNames',
+      'resolveConfig',
+      'syncNpmPackages',
+      'syncNpmPackagesAuto',
+    ])
+  })
+
+  it('exposes the options accepted by each public entry point', () => {
+    expectTypeOf(syncNpmPackages.syncNpmPackages)
+      .parameter(1)
+      .toEqualTypeOf<SyncOptions>()
+    expectTypeOf(syncNpmPackages.getValidPackageNames)
+      .parameter(0)
+      .toEqualTypeOf<DetectOptions | undefined>()
+    expectTypeOf(syncNpmPackages.syncNpmPackagesAuto)
+      .parameter(0)
+      .toEqualTypeOf<Options>()
+    expectTypeOf(
+      syncNpmPackages.defineConfig,
+    ).returns.toEqualTypeOf<OptionalOptions>()
   })
 })

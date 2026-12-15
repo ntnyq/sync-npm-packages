@@ -1,3 +1,6 @@
+/**
+ * Options for discovering public packages in a workspace.
+ */
 export interface DetectOptions {
   /**
    * Current working directory for glob
@@ -40,8 +43,16 @@ export interface DetectOptions {
    * @default false
    */
   withOptional?: boolean
+
+  /**
+   * Suppress warnings when a manifest cannot be read or parsed.
+   */
+  silent?: boolean
 }
 
+/**
+ * Options for syncing packages to a registry.
+ */
 export interface SyncOptions {
   /**
    * Target mirror site to sync
@@ -49,6 +60,13 @@ export interface SyncOptions {
    * @requires
    */
   target: 'npmmirror' | 'custom'
+
+  /**
+   * Skip requests, hooks and cache writes.
+   *
+   * @default false
+   */
+  dry?: boolean
 
   /**
    * Enable caching of synced packages to avoid duplicate syncs
@@ -139,8 +157,8 @@ export interface SyncOptions {
   verbose?: boolean
 
   /**
-   * Callback function executed after each package sync attempt
-   * Can be used for logging, metrics collection, or cleanup
+   * Runs once per package after success, final failure, or a beforeSync error.
+   * Callback errors only produce a warning unless silent mode is enabled.
    *
    * @param packageName - Name of the package that was synced
    * @param error - Error if sync failed, undefined if successful
@@ -175,15 +193,7 @@ export interface SyncOptions {
 /**
  * options
  */
-export type Options = DetectOptions &
-  SyncOptions & {
-    /**
-     * Dry run
-     *
-     * @default false
-     */
-    dry?: boolean
-  }
+export type Options = DetectOptions & SyncOptions
 
 /**
  * All property is optional

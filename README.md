@@ -133,27 +133,28 @@ sync-npm-packages --target custom --registry registry.example.com --sync-method 
 
 #### CLI Options
 
-| Option                 | Type      | Default | Description                                           |
-| ---------------------- | --------- | ------- | ----------------------------------------------------- |
-| `--target`             | `string`  | -       | Target mirror registry (required)                     |
-| `--sync-method`        | `string`  | `PUT`   | HTTP method for sync request (`PUT`, `POST`, `PATCH`) |
-| `--sync-path-template` | `string`  | -       | Custom sync path template with `{packageName}`        |
-| `--cwd`                | `string`  | -       | Working directory                                     |
-| `--ignore`             | `string`  | -       | Ignore glob pattern                                   |
-| `--include`            | `string`  | -       | Additional packages to sync                           |
-| `--exclude`            | `string`  | -       | Exclude packages from sync                            |
-| `--with-optional`      | `boolean` | `false` | Include optionalDependencies                          |
-| `--no-default-ignore`  | `boolean` | -       | Disable default ignore patterns                       |
-| `--retry`              | `number`  | `3`     | Number of retry attempts                              |
-| `--retry-delay`        | `number`  | `1000`  | Delay between retries (ms)                            |
-| `--concurrency`        | `number`  | `5`     | Max concurrent requests                               |
-| `--timeout`            | `number`  | `10000` | Request timeout (ms)                                  |
-| `--verbose`            | `boolean` | `false` | Enable detailed output                                |
-| `--silent`             | `boolean` | `false` | Suppress all output                                   |
-| `--debug`              | `boolean` | `false` | Enable debug mode                                     |
-| `--dry`                | `boolean` | `false` | Dry run without actual sync                           |
-| `--version`            | -         | -       | Show version                                          |
-| `--help`               | -         | -       | Show help                                             |
+| Option                 | Type      | Default | Description                                               |
+| ---------------------- | --------- | ------- | --------------------------------------------------------- |
+| `--target`             | `string`  | -       | Target mirror registry (required)                         |
+| `--registry`           | `string`  | -       | Public registry host or HTTPS URL, optionally with a port |
+| `--sync-method`        | `string`  | `PUT`   | HTTP method for sync request (`PUT`, `POST`, `PATCH`)     |
+| `--sync-path-template` | `string`  | -       | Custom sync path template with `{packageName}`            |
+| `--cwd`                | `string`  | -       | Working directory                                         |
+| `--ignore`             | `string`  | -       | Ignore glob pattern                                       |
+| `--include`            | `string`  | -       | Additional packages to sync                               |
+| `--exclude`            | `string`  | -       | Exclude packages from sync                                |
+| `--with-optional`      | `boolean` | `false` | Include optionalDependencies                              |
+| `--no-default-ignore`  | `boolean` | -       | Disable default ignore patterns                           |
+| `--retry`              | `number`  | `3`     | Number of retry attempts                                  |
+| `--retry-delay`        | `number`  | `1000`  | Delay between retries (ms)                                |
+| `--concurrency`        | `number`  | `5`     | Max concurrent requests                                   |
+| `--timeout`            | `number`  | `10000` | Request timeout (ms)                                      |
+| `--verbose`            | `boolean` | `false` | Enable detailed output                                    |
+| `--silent`             | `boolean` | `false` | Suppress all output                                       |
+| `--debug`              | `boolean` | `false` | Enable debug mode                                         |
+| `--dry`                | `boolean` | `false` | Dry run without actual sync                               |
+| `--version`            | -         | -       | Show version                                              |
+| `--help`               | -         | -       | Show help                                                 |
 
 ### In npm Scripts
 
@@ -217,7 +218,7 @@ JSON configs support IntelliSense via JSON schema:
 ### Priority
 
 > [!NOTE]
-> CLI options override config file settings.
+> Only explicitly supplied CLI options override file settings. Defaults apply after merging. The CLI looks for configuration from the launch directory. The `cwd` option controls package discovery.
 
 ## GitHub Actions Integration
 
@@ -321,7 +322,7 @@ Auto-detect and sync packages from workspace.
 
 ```ts
 function syncNpmPackagesAuto(
-  options?: SyncOptions & DetectOptions,
+  options: SyncOptions & DetectOptions,
 ): Promise<void>
 ```
 
@@ -359,6 +360,7 @@ Options for package detection in workspace.
 | `exclude`       | `string \| string[]` | `[]`            | Package names to exclude from sync |
 | `ignore`        | `string \| string[]` | `[]`            | Glob patterns to ignore            |
 | `include`       | `string \| string[]` | `[]`            | Additional packages to sync        |
+| `silent`        | `boolean`            | `false`         | Suppress manifest warnings         |
 | `withOptional`  | `boolean`            | `false`         | Include `optionalDependencies`     |
 
 ### `SyncOptions`
@@ -368,6 +370,7 @@ Options for syncing packages to mirrors.
 | Property           | Type                                                     | Default       | Description                                                |
 | ------------------ | -------------------------------------------------------- | ------------- | ---------------------------------------------------------- |
 | `target`           | `'npmmirror' \| 'custom'`                                | -             | Target mirror registry (required)                          |
+| `dry`              | `boolean`                                                | `false`       | Skip requests, hooks and cache writes                      |
 | `debug`            | `boolean`                                                | `false`       | Enable debug logging                                       |
 | `retry`            | `number`                                                 | `3`           | Number of retry attempts on failure                        |
 | `retryDelay`       | `number`                                                 | `1000`        | Delay between retries in milliseconds                      |
@@ -381,15 +384,17 @@ Options for syncing packages to mirrors.
 | `cache`            | `boolean`                                                | `false`       | Enable caching of synced packages                          |
 | `cacheDir`         | `string`                                                 | `.sync-cache` | Cache directory path                                       |
 | `beforeSync`       | `(name: string) => void \| Promise<void>`                | -             | Hook before each sync                                      |
-| `afterSync`        | `(name: string, error?: Error) => void \| Promise<void>` | -             | Hook after each sync                                       |
+| `afterSync`        | `(name: string, error?: Error) => void \| Promise<void>` | -             | Hook called once per package after success or failure      |
 
-### Advanced Features
+Use non-negative integers for `retry` and `retryDelay`, and positive integers for `concurrency` and `timeout`. Each request has a deadline covering connection setup and response processing. Both timer values are limited to 2,147,483,647 ms.
 
-For detailed information about advanced features, see [ADVANCED.md](ADVANCED.md):
+Only failed registry requests are retried. If `beforeSync` throws, the request is skipped and `afterSync` receives the error. If `afterSync` throws or rejects, the sync result is preserved and a warning is logged unless `silent` is enabled.
 
-- **Hooks** (`beforeSync`, `afterSync`) - Execute custom logic before/after sync
-- **Caching** - Automatically skip already synced packages
-- **Custom Registries** - Sync to non-default mirror endpoints
+### Caching
+
+Set `cache: true` to reuse successful syncs for the same target, registry, HTTP method and path template. The CLI and `syncNpmPackagesAuto` sync a workspace package again when its version changes. Direct calls to `syncNpmPackages` and external names supplied through `include` or optional dependencies use the package name alone within that destination. Disable caching or clear the cache directory to refresh those names.
+
+Each package now has a separate cache file. Older `synced-packages.json` entries have no destination or version information and are ignored. See the [cache example](./docs/EXAMPLES.md#caching).
 
 ### Default Ignore Patterns
 

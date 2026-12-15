@@ -69,6 +69,18 @@ await syncNpmPackagesAuto({
 
 ## Advanced Options
 
+### Caching
+
+```ts
+await syncNpmPackagesAuto({
+  target: 'npmmirror',
+  cache: true,
+  cacheDir: '.sync-cache',
+})
+```
+
+Changing the workspace version or sync destination triggers a new request. Set `dry: true` to skip requests, hooks and cache writes. The CLI lists pending packages with `--dry`.
+
 ### High Reliability Setup
 
 For production environments with unreliable networks:
@@ -317,11 +329,11 @@ jobs:
   release:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
-          node-version: 20
+          node-version: lts/*
           registry-url: https://registry.npmjs.org/
 
       - run: npm publish
@@ -345,11 +357,11 @@ jobs:
   release:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
-          node-version: 20
+          node-version: lts/*
           registry-url: https://registry.npmjs.org/
 
       - run: npm publish
@@ -381,12 +393,14 @@ jobs:
   release:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
-          node-version: 20
+          node-version: lts/*
           registry-url: https://registry.npmjs.org/
+
+      - uses: pnpm/action-setup@v6
 
       - name: Publish packages
         run: pnpm -r publish --access public
@@ -507,7 +521,7 @@ If some packages fail, you can:
 2. Sync them individually:
 
 ```bash
-sync-npm-packages --target npmmirror --include "failed-package-1" --include "failed-package-2" --verbose
+sync-npm-packages --target npmmirror --ignore "**/package.json" --include "failed-package-1" --include "failed-package-2" --verbose
 ```
 
 ### Handle Rate Limiting

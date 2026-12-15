@@ -1,5 +1,5 @@
 {
-  "$schema": "https://json-schema.org/draft-07/schema",
+  "$schema": "http://json-schema.org/draft-07/schema#",
   "$id": "sync-npm-packages",
   "title": "JSON schema for sync-npm-packages config",
   "description": "JSON schema for sync-npm-packages config",
@@ -20,6 +20,9 @@
     }
   },
   "properties": {
+    "$schema": {
+      "type": "string"
+    },
     "cwd": {
       "type": "string",
       "description": "Current working directory for glob"
@@ -65,28 +68,32 @@
       "default": false
     },
     "retry": {
-      "type": "number",
+      "type": "integer",
       "description": "Number of retry attempts on failure",
       "default": 3,
-      "minimum": 0
+      "minimum": 0,
+      "maximum": 9007199254740991
     },
     "retryDelay": {
-      "type": "number",
+      "type": "integer",
       "description": "Delay between retries in milliseconds",
       "default": 1000,
-      "minimum": 0
+      "minimum": 0,
+      "maximum": 2147483647
     },
     "concurrency": {
-      "type": "number",
+      "type": "integer",
       "description": "Maximum number of concurrent sync requests",
       "default": 5,
-      "minimum": 1
+      "minimum": 1,
+      "maximum": 9007199254740991
     },
     "timeout": {
-      "type": "number",
+      "type": "integer",
       "description": "Request timeout in milliseconds",
       "default": 10000,
-      "minimum": 1000
+      "minimum": 1,
+      "maximum": 2147483647
     },
     "verbose": {
       "type": "boolean",
@@ -116,7 +123,7 @@
     },
     "cache": {
       "type": "boolean",
-      "description": "Enable caching of synced packages to avoid duplicate syncs",
+      "description": "Skip successful syncs for the same destination, package and detected version",
       "default": false
     },
     "cacheDir": {
@@ -129,10 +136,30 @@
       "type": "null"
     },
     "afterSync": {
-      "description": "Callback function executed after each package sync attempt",
+      "description": "Callback executed once per package after success or failure (JS/TS config only)",
       "type": "null"
     }
   },
   "required": ["target"],
-  "additionalProperties": false
+  "additionalProperties": false,
+  "if": {
+    "properties": {
+      "target": {
+        "const": "custom"
+      }
+    },
+    "required": ["target"]
+  },
+  "then": {
+    "required": ["syncPathTemplate"],
+    "properties": {
+      "syncPathTemplate": {
+        "type": "string",
+        "pattern": "^/[!-~]*\\{packageName\\}[!-~]*$",
+        "not": {
+          "pattern": "#"
+        }
+      }
+    }
+  }
 }
